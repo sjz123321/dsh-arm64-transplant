@@ -313,7 +313,7 @@ def verify_wheel(
                 if "/" in runtime_file.split("/runtime/", 1)[1]:
                     continue
                 mode = archive.getinfo(runtime_file).external_attr >> 16
-                if platform[0] != "win_amd64" and mode & stat.S_IXUSR == 0:
+                if not platform[0].startswith("win_") and mode & stat.S_IXUSR == 0:
                     raise RuntimeError(f"{wheel} runtime executable lost its executable bit: {runtime_file}")
         elif runtime_payload:
             raise RuntimeError(f"SDK wheel unexpectedly contains runtime files: {runtime_payload}")

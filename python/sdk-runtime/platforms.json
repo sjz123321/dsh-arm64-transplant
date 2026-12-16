@@ -18,5 +18,9 @@
   "win-x64": {
     "tag": "win_amd64",
     "executable": "deepseek-harness-sdk-runtime-win-x64.exe"
+  },
+  "win-arm64": {
+    "tag": "win_arm64",
+    "executable": "deepseek-harness-sdk-runtime-win-arm64.exe"
   }
 }

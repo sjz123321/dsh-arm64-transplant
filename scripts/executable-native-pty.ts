@@ -30,7 +30,7 @@ export function resolveLinuxNodePtyAddon(
  */
 export function resolveWindowsNodePtyAddons(
   packageDirectory: string,
-  arch: 'x64',
+  arch: 'x64' | 'arm64',
 ): string[] {
   const directory = join(packageDirectory, 'prebuilds', `win32-${arch}`)
   const addons = [

@@ -101,7 +101,7 @@ class RuntimeBuildHook(BuildHookInterface):
                 continue
             if not executable.is_file():
                 raise RuntimeError(f"runtime executable is not a file: {executable}")
-            if platform_tag != "win_amd64" and executable.stat().st_mode & stat.S_IXUSR == 0:
+            if not platform_tag.startswith("win_") and executable.stat().st_mode & stat.S_IXUSR == 0:
                 raise RuntimeError(f"runtime executable is not executable: {executable}")
         build_data["pure_python"] = False
         build_data["infer_tag"] = False

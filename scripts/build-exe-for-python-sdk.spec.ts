@@ -204,7 +204,7 @@ describe('Python runtime executable builder CLI', () => {
     expect(result.stdout).toBe('')
   })
 
-  it('rejects a Windows arm64 product before any build step', () => {
+  it('accepts a Windows arm64 product and selects win32-arm64 node-pty prebuilds', () => {
     const result = run(
       { npm_execpath: 'C:\\tools\\pnpm.cjs' },
       '--skip-build',
@@ -212,9 +212,9 @@ describe('Python runtime executable builder CLI', () => {
       '--targets=node24-win-arm64',
     )
 
-    expect(result.status).not.toBe(0)
-    expect(result.stderr).toContain('Windows supports x64 only')
-    expect(result.stdout).toBe('')
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('keep only node-pty prebuilds win32-arm64')
+    expect(result.stdout).toContain('deepseek-harness-sdk-runtime-win-arm64.exe')
   })
 })
 

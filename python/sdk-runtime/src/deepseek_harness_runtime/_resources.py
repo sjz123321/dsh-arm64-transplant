@@ -73,7 +73,7 @@ def office_launch_args(root: Path, target: str) -> tuple[str, str]:
             raise FileNotFoundError(f"Office download is incomplete: {office}. Call deepseek_harness_runtime.download_office() first.")
         if complete.read_text(encoding="utf-8") != metadata["identity"]:
             raise ValueError(f"Office cache identity mismatch: {office}")
-    node = office / "node/bin" / ("node.exe" if target == "win-x64" else "node")
+    node = office / "node/bin" / ("node.exe" if target.startswith("win-") else "node")
     cli = office / "node_modules/@deepseek-ai/libreoffice-kit/lib/cli.js"
     for path in (node, cli):
         if not path.is_file():

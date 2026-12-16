@@ -143,9 +143,6 @@ class Target {
     if (!isArch(arch)) {
       throw new Error(`build-exe-for-python-sdk: target ${JSON.stringify(spec)}: arch must be one of ${ARCHES.join(', ')}, got ${JSON.stringify(arch)}.`)
     }
-    if (platform === 'win' && arch !== 'x64') {
-      throw new Error(`build-exe-for-python-sdk: target ${JSON.stringify(spec)}: Windows supports x64 only.`)
-    }
     return new Target(platform, arch)
   }
 
@@ -167,9 +164,6 @@ class Target {
     const arch = process.arch === 'x64' || process.arch === 'arm64' ? process.arch : undefined
     if (arch === undefined) {
       throw new Error(`build-exe-for-python-sdk: unsupported host arch ${process.arch}; pass --targets explicitly.`)
-    }
-    if (platform === 'win' && arch !== 'x64') {
-      throw new Error('build-exe-for-python-sdk: Windows supports x64 only; use an x64 Node process.')
     }
     return new Target(platform, arch)
   }
@@ -277,7 +271,7 @@ class BuildCli {
     return [
       'Usage: pnpm exec tsx scripts/build-exe-for-python-sdk.ts [flags]',
       '',
-      '  --targets=<t1,t2,...>  pkg targets, e.g. node24-linux-x64,node24-linux-arm64,node24-macos-arm64,node24-macos-x64,node24-win-x64.',
+      '  --targets=<t1,t2,...>  pkg targets, e.g. node24-linux-x64,node24-linux-arm64,node24-macos-arm64,node24-macos-x64,node24-win-x64,node24-win-arm64.',
       `                         Default: the host platform only. Every executable embeds Node ${NODE_VERSION}.`,
       '  --skip-build           skip `pnpm run build` (lib/ artifacts must already exist).',
       '  --build-artifacts      run `pnpm run build:artifacts` instead, omitting the aggregate test and script typechecks.',
@@ -529,13 +523,10 @@ class SingleExeBuild {
       }
     }
     if (target.platform === 'win') {
-      if (target.arch !== 'x64') {
-        throw new Error('build-exe-for-python-sdk: Windows supports x64 only.')
-      }
       const host = Target.host()
       if (target.platform !== host.platform || target.arch !== host.arch) {
         throw new Error(
-          'build-exe-for-python-sdk: build the Windows runtime under x64 Node on its target host; '
+          `build-exe-for-python-sdk: build the Windows runtime under ${target.arch} Node on its target host; `
           + `target ${target.platform}-${target.arch} does not match host ${host.platform}-${host.arch}.`,
         )
       }

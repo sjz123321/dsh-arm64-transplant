@@ -1,0 +1,362 @@
+name: Build Windows ARM64 (CLI + Web UI + Office/Python + Single-Exe)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_portable:
+        description: Build self-contained Windows ARM64 portable ZIP (CLI + Web UI + Office + Python 3.12)
+        type: boolean
+        default: true
+      build_single_exe:
+        description: Build Windows ARM64 single-exe and Python SDK win_arm64 wheel
+        type: boolean
+        default: true
+      build_cua_helper:
+        description: Build native win-arm64 CUA helper (dsh-cua-windows.exe)
+        type: boolean
+        default: true
+      run_native_tests:
+        description: Run Win64 ARM64 ABI probes and core native Vitest suites
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'win-arm64-v*'
+
+concurrency:
+  group: win-arm64-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  PRIMARY_NODE_VERSION: '^24.22.3'
+  DSH_TELEMETRY_DISABLED: '1'
+  DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: ${{ vars.DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER }}
+
+jobs:
+  build-win-arm64:
+    name: windows-11-arm (CLI + Web UI + Office/Python)
+    runs-on: windows-11-arm
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Enable Windows Developer Mode (symlink support)
+        run: >-
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"
+          /t REG_DWORD /f /v "AllowDevelopmentWithoutDevLicense" /d "1"
+
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          architecture: arm64
+          cache: pnpm
+
+      - uses: actions/setup-python@v6.3.0
+        with:
+          python-version: '3.12'
+          architecture: arm64
+
+      - uses: actions/setup-dotnet@v5.4.0
+        if: github.event_name == 'push' || inputs.build_cua_helper || inputs.run_native_tests
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Verify native Windows ARM64 toolchain
+        id: meta
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node -e "const os=require('node:os'); const info={platform:process.platform,arch:process.arch,node:process.version,cpus:os.availableParallelism(),memGB:Math.round(os.totalmem()/1073741824)}; console.log(JSON.stringify(info)); if(process.platform!=='win32'||process.arch!=='arm64') throw new Error('Expected native win32-arm64 Node, got '+process.platform+'-'+process.arch)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $wheelVersion = (& python -c "import runpy; r=runpy.run_path('scripts/build-python-release.py'); print(r['pep440_version'](r['repository_version']()))").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $wheelVersion) { throw 'Failed to resolve PEP 440 wheel version' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "wheel_version=$wheelVersion" >> $env:GITHUB_OUTPUT
+          Write-Host "Repository version: $version (wheel: $wheelVersion)"
+
+      - name: Install Python build tooling
+        if: github.event_name == 'push' || inputs.build_single_exe
+        run: python -m pip install uv==0.11.23
+
+      - uses: actions/cache@v6.1.0
+        if: github.event_name == 'push' || inputs.build_single_exe
+        with:
+          path: ~/.pkg-cache
+          key: pkg-fetch-node24-win-arm64-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pkg-fetch-node24-win-arm64-
+
+      - uses: actions/cache@v6.1.0
+        if: github.event_name == 'push' || inputs.build_portable
+        with:
+          path: ${{ runner.temp }}/dsh-primary-runtime-cache
+          key: primary-runtime-win-arm64-${{ hashFiles('scripts/primary-runtime/lock.json') }}
+          restore-keys: |
+            primary-runtime-win-arm64-
+
+      - name: Install locked workspace dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $drive = (Split-Path -Qualifier $env:GITHUB_WORKSPACE).TrimEnd(':')
+          $fs = (Get-Volume -DriveLetter $drive).FileSystem
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            if ($fs -eq 'ReFS') {
+              pnpm install --frozen-lockfile --package-import-method=clone
+            } else {
+              pnpm install --frozen-lockfile
+            }
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            if ($attempt -lt 3) {
+              Write-Warning "pnpm install attempt $attempt failed; retrying in 10s..."
+              Start-Sleep -Seconds 10
+            }
+          }
+          exit 1
+
+      - name: Build CLI, Host/Client packages, and Web UI
+        env:
+          DSH_BUILD_CLIENT_PROFILE: official
+        run: pnpm run build
+
+      - name: Run Win64 ARM64 ABI probes (win32-process & sandbox-windows-acl)
+        if: github.event_name == 'push' || inputs.run_native_tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            Write-Warning 'vswhere.exe not found; skipping C++ ABI probe compilation.'
+            exit 0
+          }
+          $vsPath = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath | Select-Object -First 1)
+          if (-not $vsPath) {
+            Write-Warning 'MSVC ARM64 C++ tools not installed on this runner; skipping C++ ABI probe compilation.'
+            exit 0
+          }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvarsall.bat'
+          $probeOut = Join-Path $env:RUNNER_TEMP 'abi-probes-arm64'
+          New-Item -ItemType Directory -Force -Path $probeOut | Out-Null
+          $probes = @(
+            @{ Name = 'win32-process'; Source = 'packages\subprocess\win32-process\verify\abi-probe.cpp'; Libs = '' },
+            @{ Name = 'sandbox-windows-acl'; Source = 'packages\sandbox\sandbox-windows-acl\verify\abi-probe.cpp'; Libs = 'advapi32.lib' }
+          )
+          foreach ($p in $probes) {
+            $exe = Join-Path $probeOut "$($p.Name)-abi-probe.exe"
+            $obj = Join-Path $probeOut "$($p.Name)-abi-probe.obj"
+            $cmdFile = Join-Path $probeOut "build-$($p.Name).cmd"
+            $srcAbs = (Resolve-Path $p.Source).Path
+            $lines = @(
+              '@echo off',
+              "call `"$vcvars`" arm64 >nul",
+              'if errorlevel 1 exit /b %errorlevel%',
+              "cl /nologo /std:c++17 /EHsc /W4 `"$srcAbs`" /Fo`"$obj`" /Fe`"$exe`" $($p.Libs)"
+            )
+            Set-Content -Path $cmdFile -Value $lines -Encoding ASCII
+            & $env:ComSpec /d /c $cmdFile
+            if ($LASTEXITCODE -ne 0) { throw "Failed to compile $($p.Name) ABI probe for ARM64" }
+            Write-Host "=== Running $($p.Name) ARM64 ABI probe ==="
+            & $exe
+            if ($LASTEXITCODE -ne 0) { throw "$($p.Name) ARM64 ABI probe failed" }
+          }
+
+      - name: Run Windows ARM64 native tests
+        if: github.event_name == 'push' || inputs.run_native_tests
+        run: >-
+          pnpm exec vitest run
+          --no-file-parallelism
+          --testTimeout 90000
+          packages/subprocess/win32-process/tests
+          packages/subprocess/subprocess-local/tests/process-exit.spec.ts
+          packages/shell/tool-pwsh/tests/loader.spec.ts
+          packages/document/office-kit/tests/engine-resolver.spec.ts
+          packages/workflow/workflow-ptc/tests/workflow-ptc.spec.ts
+          scripts/primary-runtime/prepare.spec.ts
+
+      - name: Build and test Windows ARM64 CUA helper
+        if: github.event_name == 'push' || inputs.build_cua_helper
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet restore packages/computer-use/cua-windows/native/cua-windows.slnx --locked-mode
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project packages/computer-use/cua-windows/native/tests/Protocol.Tests.csproj --configuration Release --no-restore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $outDir = 'dist/cua-helper-win-arm64'
+          dotnet publish packages/computer-use/cua-windows/native/entry/CuaWindows.csproj `
+            --configuration Release `
+            --runtime win-arm64 `
+            --self-contained true `
+            --no-restore `
+            --output $outDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $sdk = (& dotnet --version).Trim()
+          $keyBytes = [Text.Encoding]::UTF8.GetBytes("$env:GITHUB_SHA`n$sdk`nwin-arm64")
+          $buildKey = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($keyBytes)).ToLowerInvariant()
+          $directory = (Resolve-Path $outDir).Path
+          $exe = Join-Path $directory 'dsh-cua-windows.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing helper executable: $exe" }
+          $files = [ordered]@{}
+          Get-ChildItem $directory -Recurse -File | Sort-Object FullName | ForEach-Object {
+            $relative = [IO.Path]::GetRelativePath($directory, $_.FullName) -replace '\\', '/'
+            $files[$relative] = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          $metadata = [ordered]@{
+            schemaVersion = 1
+            platform = 'windows'
+            buildKey = $buildKey
+            version = '${{ steps.meta.outputs.version }}'
+            commit = $env:GITHUB_SHA
+            architecture = 'arm64'
+            executable = 'dsh-cua-windows.exe'
+            sha256 = $files['dsh-cua-windows.exe']
+            signing = 'unsigned'
+            files = $files
+          }
+          $json = $metadata | ConvertTo-Json -Depth 5
+          Set-Content -Path (Join-Path $directory 'cua-helper.json') -Value "$json`n" -NoNewline -Encoding utf8NoBOM
+
+          New-Item -ItemType Directory -Force -Path 'dist/release' | Out-Null
+          $zipPath = "dist/release/cua-helper-win-arm64-${{ steps.meta.outputs.version }}.zip"
+          Compress-Archive -Path "$outDir/*" -DestinationPath $zipPath -Force
+
+      - name: Prepare and smoke win-arm64 primary runtime (Node 24 + Python 3.12 + Office wheels)
+        if: github.event_name == 'push' || inputs.build_portable
+        run: >-
+          pnpm exec tsx scripts/primary-runtime/prepare.ts
+          --target win-arm64
+          --output dist/primary-runtime-out
+          --cache "${{ runner.temp }}/dsh-primary-runtime-cache"
+
+      - name: Assemble and smoke Windows ARM64 portable bundle
+        if: github.event_name == 'push' || inputs.build_portable
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $args = @(
+            'exec', 'tsx', 'scripts/build-win-arm64-portable.ts',
+            '--skip-build',
+            '--output', 'dist/dsh-win-arm64-portable',
+            '--primary-runtime', 'dist/primary-runtime-out/primary-runtime'
+          )
+          if (Test-Path -LiteralPath 'dist/cua-helper-win-arm64/dsh-cua-windows.exe') {
+            $args += @('--cua-helper', 'dist/cua-helper-win-arm64')
+          }
+          pnpm @args
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path 'dist/release' | Out-Null
+          $zipAbs = Join-Path (Resolve-Path 'dist/release').Path "dsh-win-arm64-portable-${{ steps.meta.outputs.version }}.zip"
+          if (Test-Path -LiteralPath $zipAbs) { Remove-Item -LiteralPath $zipAbs -Force }
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            Push-Location 'dist'
+            try {
+              & 7z a -tzip -mx=5 $zipAbs 'dsh-win-arm64-portable'
+              if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
+            } finally {
+              Pop-Location
+            }
+          } else {
+            Push-Location 'dist'
+            try {
+              & tar.exe -a -cf $zipAbs 'dsh-win-arm64-portable'
+              if ($LASTEXITCODE -ne 0) { throw "tar.exe failed with exit code $LASTEXITCODE" }
+            } finally {
+              Pop-Location
+            }
+          }
+
+      - name: Build single-exe (node24-win-arm64) and Python SDK win_arm64 wheel
+        if: github.event_name == 'push' || inputs.build_single_exe
+        env:
+          DSH_BUILD_CLIENT_PROFILE: official
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm exec tsx scripts/build-exe-for-python-sdk.ts --targets=node24-win-arm64 --skip-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exe = Join-Path $PWD 'dist-exe\deepseek-harness-sdk-runtime-win-arm64.exe'
+          $rg = Join-Path $PWD 'dist-exe\deepseek-harness-sdk-runtime-win-arm64-rg.exe'
+          foreach ($bin in @($exe, $rg)) {
+            if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { throw "Missing single-exe payload: $bin" }
+            node -e "const fs=require('node:fs'); const b=fs.readFileSync(process.argv[1]); const off=b.readUInt32LE(0x3c); const m=b.readUInt16LE(off+4); console.log(process.argv[1], 'PE machine=0x'+m.toString(16)); if(m!==0xaa64) throw new Error('Expected ARM64 PE (0xaa64), got 0x'+m.toString(16))" $bin
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          python scripts/build-python-release.py --package sdk --output-dir dist/release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/build-python-release.py --package runtime --platform win-arm64 --runtime-exe $exe --output-dir dist/release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $singleStage = Join-Path $env:RUNNER_TEMP 'dsh-win-arm64-single-exe'
+          if (Test-Path -LiteralPath $singleStage) { Remove-Item -LiteralPath $singleStage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $singleStage | Out-Null
+          Copy-Item -LiteralPath $exe -Destination $singleStage
+          Copy-Item -LiteralPath $rg -Destination $singleStage
+          Copy-Item -LiteralPath 'dist-exe\win-arm64' -Destination (Join-Path $singleStage 'win-arm64') -Recurse
+          $singleZip = Join-Path (Resolve-Path 'dist/release').Path "dsh-win-arm64-single-exe-${{ steps.meta.outputs.version }}.zip"
+          Compress-Archive -Path "$singleStage/*" -DestinationPath $singleZip -Force
+
+      - name: Smoke test installed win_arm64 Python SDK and runtime wheels
+        if: github.event_name == 'push' || inputs.build_single_exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wheelVersion = '${{ steps.meta.outputs.wheel_version }}'
+          $sdkWheel = "dist/release/deepseek_harness_sdk-$wheelVersion-py3-none-any.whl"
+          $runtimeWheel = "dist/release/deepseek_harness_runtime_bin-$wheelVersion-py3-none-win_arm64.whl"
+          $venv = (& python -c 'import tempfile; print(tempfile.mkdtemp(prefix="dsh-arm64-smoke-"))').Trim()
+          python -m venv $venv
+          $smokePython = Join-Path $venv 'Scripts\python.exe'
+          & $smokePython -m pip install $sdkWheel $runtimeWheel 'pytest>=8.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $blackboxRoot = (& python -c 'import tempfile; print(tempfile.mkdtemp(prefix="dsh-arm64-blackbox-"))').Trim()
+          Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+          Remove-Item Env:DSH_RUNTIME_MODE -ErrorAction SilentlyContinue
+          Push-Location $blackboxRoot
+          try {
+            & $smokePython "$env:GITHUB_WORKSPACE\scripts\smoke-python-runtime.py" --scenario all --installed-wheel
+            if ($LASTEXITCODE -ne 0) { throw "Installed-wheel black-box smoke failed ($LASTEXITCODE)" }
+          } finally {
+            Pop-Location
+          }
+          & $smokePython -I "$env:GITHUB_WORKSPACE\python\sdk\tests\run_installed_commands.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate SHA256SUMS
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath 'dist/release')) { exit 0 }
+          $lines = Get-ChildItem 'dist/release' -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          Set-Content -Path 'dist/release/SHA256SUMS.txt' -Value $lines -Encoding utf8NoBOM
+          Get-Content 'dist/release/SHA256SUMS.txt'
+
+      - name: Upload Windows ARM64 artifacts
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: dsh-win-arm64-${{ steps.meta.outputs.version }}-${{ github.run_id }}
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release on win-arm64-v* tag
+        if: startsWith(github.ref, 'refs/tags/win-arm64-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $files = (Get-ChildItem 'dist/release' -File | ForEach-Object { $_.FullName })
+          gh release create $tag @files --title "DeepSeek Harness Windows ARM64 ($tag)" --generate-notes
