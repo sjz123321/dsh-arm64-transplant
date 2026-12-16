@@ -2,25 +2,40 @@
  * Assemble a self-contained Windows ARM64 portable bundle for CLI, Web UI, Office, and Python.
  *
  * The output directory carries:
- * - `app/`: symlink-free production deployment of `@deepseek-ai/dsh` (CLI + Web UI + win32-arm64 native addons)
+ * - `app/`: symlink-free production installation of `@deepseek-ai/dsh` and its full
+ *   dependency + peerDependency closure (CLI + Web UI + win32-arm64 native addons)
  * - `primary-runtime/`: locked native ARM64 Node.js, pnpm, Python 3.12, and Office/scientific wheels
  * - `cua-windows/`: optional native win-arm64 `dsh-cua-windows.exe` helper payload
  * - `dsh.cmd` / `dsh-web.cmd`: launchers pinned to the bundled ARM64 Node and Python interpreters
  */
 
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, globSync, mkdtempSync, readFileSync } from 'node:fs'
 import { cp, glob, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
-import { deduplicateStagedWorkspacePackages, materializeStagedLinks } from './build-exe-for-python-sdk-staging.ts'
+import yaml from 'js-yaml'
+import { DESKTOP_RUNTIME_DEPENDENCY_OVERRIDES, DESKTOP_RUNTIME_PATCHES } from '../apps/desktop/scripts/runtime-patch-policy.ts'
+import { materializeStagedLinks } from './build-exe-for-python-sdk-staging.ts'
 import { resolveWindowsNodePtyAddons } from './executable-native-pty.ts'
-import { pnpmInvocation, verifyStagedDependencies } from './executable-packaging.ts'
+import { pnpmInvocation } from './executable-packaging.ts'
+import { acceptsNpmPlatform } from './npm-platform.ts'
 import { preparePrimaryRuntime, smokePrimaryRuntime } from './primary-runtime/prepare.ts'
 
 const root = resolve(import.meta.dirname, '..')
 const TARGET = 'win-arm64'
-const DEPLOY_PACKAGE = '@deepseek-ai/dsh'
+const TARGET_PLATFORM = 'win32'
+const TARGET_ARCH = 'arm64'
+const ROOT_PACKAGE = '@deepseek-ai/dsh'
+const WORKSPACE_MANIFEST_PATTERNS = [
+  'apps/*/package.json',
+  'packages/*/*/package.json',
+  'vendor/*/package.json',
+  'vendor/im/*/package.json',
+  'native/system/packages/*/package.json',
+] as const
+const PACK_BATCH_SIZE = 80
 
 /** Parsed command-line options for portable bundle assembly. */
 export interface PortableBuildOptions {
@@ -30,6 +45,13 @@ export interface PortableBuildOptions {
   readonly cuaHelper: string | undefined
   readonly skipBuild: boolean
   readonly skipSmoke: boolean
+}
+
+interface WorkspacePackage {
+  readonly name: string
+  readonly version: string
+  readonly directory: string
+  readonly manifest: Readonly<Record<string, unknown>>
 }
 
 /**
@@ -60,11 +82,11 @@ export function parsePortableArgs(args: readonly string[]): PortableBuildOptions
   }
 }
 
-async function runPnpm(label: string, args: readonly string[]): Promise<void> {
+async function runPnpm(label: string, args: readonly string[], cwd: string = root): Promise<void> {
   const [command, commandArgs] = pnpmInvocation([...args])
   await new Promise<void>((resolvePromise, reject) => {
     const child = spawn(command, commandArgs, {
-      cwd: root,
+      cwd,
       stdio: 'inherit',
       env: process.env,
     })
@@ -74,6 +96,196 @@ async function runPnpm(label: string, args: readonly string[]): Promise<void> {
       else reject(new Error(`build-win-arm64-portable: ${label} failed (${String(code ?? signal)})`))
     })
   })
+}
+
+function discoverWorkspacePackages(): Map<string, WorkspacePackage> {
+  const packages = new Map<string, WorkspacePackage>()
+  for (const manifestPath of globSync([...WORKSPACE_MANIFEST_PATTERNS], { cwd: root }).sort()) {
+    const normalized = manifestPath.replaceAll('\\', '/')
+    const manifest = JSON.parse(readFileSync(join(root, manifestPath), 'utf8')) as Record<string, unknown>
+    if (manifest.private === true) continue
+    if (typeof manifest.name !== 'string' || typeof manifest.version !== 'string') continue
+    packages.set(manifest.name, {
+      name: manifest.name,
+      version: manifest.version,
+      directory: normalized.slice(0, normalized.length - '/package.json'.length),
+      manifest,
+    })
+  }
+  return packages
+}
+
+function dependencyNames(manifest: Readonly<Record<string, unknown>>, section: string): string[] {
+  const value = manifest[section]
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) return []
+  return Object.keys(value).sort()
+}
+
+function selectPortableClosure(packages: ReadonlyMap<string, WorkspacePackage>): WorkspacePackage[] {
+  const selected = new Map<string, WorkspacePackage>()
+  const visit = (name: string): void => {
+    if (selected.has(name)) return
+    const pkg = packages.get(name)
+    if (pkg === undefined) return
+    selected.set(name, pkg)
+    for (const section of ['dependencies', 'peerDependencies'] as const) {
+      for (const dependency of dependencyNames(pkg.manifest, section)) {
+        visit(dependency)
+      }
+    }
+    for (const dependency of dependencyNames(pkg.manifest, 'optionalDependencies')) {
+      const optional = packages.get(dependency)
+      if (optional === undefined) continue
+      if (acceptsNpmPlatform(optional.manifest.os, TARGET_PLATFORM)
+        && acceptsNpmPlatform(optional.manifest.cpu, TARGET_ARCH)) {
+        visit(dependency)
+      }
+    }
+  }
+  if (!packages.has(ROOT_PACKAGE)) {
+    throw new Error(`build-win-arm64-portable: workspace package ${ROOT_PACKAGE} not found`)
+  }
+  visit(ROOT_PACKAGE)
+  return [...selected.values()].sort((left, right) => left.name.localeCompare(right.name))
+}
+
+function tarballFilename(pkg: WorkspacePackage): string {
+  const unscoped = pkg.name.startsWith('@') ? pkg.name.slice(1).replace('/', '-') : pkg.name
+  return `${unscoped}-${pkg.version}.tgz`
+}
+
+async function packWorkspaceClosure(selected: readonly WorkspacePackage[], tarballDir: string): Promise<void> {
+  await mkdir(tarballDir, { recursive: true })
+  for (let index = 0; index < selected.length; index += PACK_BATCH_SIZE) {
+    const batch = selected.slice(index, index + PACK_BATCH_SIZE)
+    await runPnpm(`pack batch ${String(Math.floor(index / PACK_BATCH_SIZE) + 1)}`, [
+      'pack',
+      '--recursive',
+      '--workspace-concurrency=8',
+      ...batch.map(pkg => `--filter=./${pkg.directory}`),
+      '--pack-destination',
+      tarballDir,
+    ])
+  }
+  for (const pkg of selected) {
+    const file = join(tarballDir, tarballFilename(pkg))
+    if (!existsSync(file)) {
+      throw new Error(`build-win-arm64-portable: missing packed tarball for ${pkg.name} at ${file}`)
+    }
+  }
+}
+
+async function installStandaloneApp(selected: readonly WorkspacePackage[], tarballDir: string, appDir: string): Promise<void> {
+  const stagingRoot = mkdtempSync(join(tmpdir(), 'dsh-win-arm64-app-'))
+  try {
+    const stagedTarballs = join(stagingRoot, '.tarballs')
+    await cp(tarballDir, stagedTarballs, { recursive: true })
+
+    const tarballSpecs = Object.fromEntries(
+      selected.map(pkg => [pkg.name, `file:./.tarballs/${tarballFilename(pkg)}`]),
+    )
+    await writeFile(join(stagingRoot, 'package.json'), `${JSON.stringify({
+      name: '@deepseek-ai/dsh-win-arm64-portable-app',
+      private: true,
+      type: 'module',
+      dependencies: tarballSpecs,
+    }, null, 2)}\n`, 'utf8')
+
+    const packedNames = selected.map(pkg => pkg.name)
+    const pnpmfile = [
+      "'use strict'",
+      `const packed = new Set(${JSON.stringify(packedNames)})`,
+      'module.exports = {',
+      '  hooks: {',
+      '    readPackage(pkg) {',
+      '      if (pkg.optionalDependencies) {',
+      '        for (const name of Object.keys(pkg.optionalDependencies)) {',
+      "          if ((name.startsWith('@deepseek-ai/dsh-') || name.startsWith('@deepseek-ai/node-addon-system-')) && !packed.has(name)) {",
+      '            delete pkg.optionalDependencies[name]',
+      '          }',
+      '        }',
+      '      }',
+      '      return pkg',
+      '    },',
+      '  },',
+      '}',
+      '',
+    ].join('\n')
+    await writeFile(join(stagingRoot, '.pnpmfile.cjs'), pnpmfile, 'utf8')
+
+    const rootWorkspace = yaml.load(await readFile(join(root, 'pnpm-workspace.yaml'), 'utf8')) as {
+      overrides?: Record<string, string>
+      allowBuilds?: Record<string, boolean>
+      patchedDependencies?: Record<string, string>
+    }
+
+    const overrides: Record<string, string> = {}
+    for (const [key, value] of Object.entries(rootWorkspace.overrides ?? {})) {
+      if (!value.startsWith('link:')) overrides[key] = value
+    }
+    Object.assign(overrides, DESKTOP_RUNTIME_DEPENDENCY_OVERRIDES, tarballSpecs)
+
+    const allowBuilds: Record<string, boolean> = {}
+    for (const [key, value] of Object.entries(rootWorkspace.allowBuilds ?? {})) {
+      if (key.startsWith('@deepseek-ai/dsh-subprocess-local@')) continue
+      allowBuilds[key] = value
+    }
+    const subprocessLocalSpec = tarballSpecs['@deepseek-ai/dsh-subprocess-local']
+    allowBuilds['@deepseek-ai/dsh-subprocess-local'] = true
+    if (subprocessLocalSpec !== undefined) {
+      allowBuilds[`@deepseek-ai/dsh-subprocess-local@${subprocessLocalSpec.replace('file:./', 'file:')}`] = true
+    }
+
+    const patchedDependencies: Record<string, string> = {}
+    await mkdir(join(stagingRoot, 'patches'), { recursive: true })
+    for (const [spec, rule] of Object.entries(DESKTOP_RUNTIME_PATCHES)) {
+      if (rule.scope !== 'shared') continue
+      const sourceRel = rootWorkspace.patchedDependencies?.[spec]
+      if (sourceRel === undefined) {
+        throw new Error(`build-win-arm64-portable: missing root patch path for ${spec}`)
+      }
+      const targetRel = `patches/${spec.replaceAll('/', '__')}.patch`
+      await cp(join(root, sourceRel), join(stagingRoot, targetRel))
+      patchedDependencies[spec] = targetRel
+    }
+
+    await writeFile(join(stagingRoot, 'pnpm-workspace.yaml'), yaml.dump({
+      packages: ['.'],
+      nodeLinker: 'hoisted',
+      autoInstallPeers: true,
+      packageImportMethod: 'copy',
+      enableGlobalVirtualStore: false,
+      allowUnusedPatches: true,
+      overrides,
+      allowBuilds,
+      patchedDependencies,
+    }), 'utf8')
+
+    await runPnpm('install standalone app', [
+      'install',
+      '--prod',
+      '--no-frozen-lockfile',
+      '--config.ignore-workspace-root-check=true',
+    ], stagingRoot)
+
+    await materializeStagedLinks(stagingRoot)
+
+    await mkdir(appDir, { recursive: true })
+    const excludedPmEntries = new Set(['.bin', '.pnpm', '.modules.yaml', '.pnpm-workspace-state-v1.json'])
+    const sourceModules = join(stagingRoot, 'node_modules')
+    await cp(sourceModules, join(appDir, 'node_modules'), {
+      recursive: true,
+      dereference: true,
+      filter: source => !excludedPmEntries.has(source.slice(sourceModules.length + 1).split(sep)[0] ?? ''),
+    })
+    await writeFile(join(appDir, 'package.json'), `${JSON.stringify({
+      name: '@deepseek-ai/dsh-win-arm64-portable-app',
+      private: true,
+      type: 'module',
+    }, null, 2)}\n`, 'utf8')
+  } finally {
+    await rm(stagingRoot, { recursive: true, force: true })
+  }
 }
 
 async function pruneForeignNativePayloads(appDir: string): Promise<void> {
@@ -122,7 +334,8 @@ function assertExists(path: string, label: string): void {
 function verifyPortableTree(outputDir: string, expectCuaHelper: boolean): void {
   const appDir = join(outputDir, 'app')
   const runtimeDir = join(outputDir, 'primary-runtime')
-  assertExists(join(appDir, 'lib', 'bin.js'), 'CLI entry')
+  assertExists(join(appDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'), 'CLI entry')
+  assertExists(join(appDir, 'node_modules', '@deepseek-ai', 'cordis-plugin-group', 'lib', 'index.js'), 'Cordis group plugin')
   assertExists(join(appDir, 'node_modules', '@deepseek-ai', 'dsh-web-frontend', 'dist', 'index.html'), 'Web UI bundle')
   assertExists(join(appDir, 'node_modules', '@deepseek-ai', 'libreoffice-kit-win32-arm64', 'package.json'), 'LibreOffice Kit win32-arm64 engine')
   assertExists(join(appDir, 'node_modules', '@koromix', 'koffi-win32-arm64', 'package.json'), 'Koffi win32-arm64 binding')
@@ -143,7 +356,7 @@ async function writeLaunchers(outputDir: string, version: string, hasCuaHelper: 
     'set "DSH_PORTABLE_ROOT=%~dp0"',
     'set "DSH_PRIMARY_RUNTIME=%DSH_PORTABLE_ROOT%primary-runtime"',
     'set "PATH=%DSH_PRIMARY_RUNTIME%\\dependencies\\node\\bin;%DSH_PRIMARY_RUNTIME%\\dependencies\\python;%DSH_PRIMARY_RUNTIME%\\dependencies\\python\\Scripts;%PATH%"',
-    '"%DSH_PRIMARY_RUNTIME%\\dependencies\\node\\bin\\node.exe" --heapsnapshot-near-heap-limit=1 --report-on-fatalerror "%DSH_PORTABLE_ROOT%app\\lib\\bin.js" %*',
+    '"%DSH_PRIMARY_RUNTIME%\\dependencies\\node\\bin\\node.exe" --heapsnapshot-near-heap-limit=1 --report-on-fatalerror "%DSH_PORTABLE_ROOT%app\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js" %*',
     'exit /b %errorlevel%',
     '',
   ].join('\r\n')
@@ -195,23 +408,19 @@ async function main(): Promise<void> {
   await rm(options.output, { recursive: true, force: true })
   await mkdir(options.output, { recursive: true })
 
-  const appDir = join(options.output, 'app')
-  await runPnpm('deploy @deepseek-ai/dsh', [
-    '--filter',
-    DEPLOY_PACKAGE,
-    'deploy',
-    '--prod',
-    '--config.allow-unused-patches=true',
-    '--config.node-linker=hoisted',
-    `--config.pnpmfile=${join(root, 'scripts', 'python-runtime-deploy.pnpmfile.mjs')}`,
-    '--config.link-workspace-packages=true',
-    '--config.hoist-workspace-packages=false',
-    appDir,
-  ])
+  const workspacePackages = discoverWorkspacePackages()
+  const closure = selectPortableClosure(workspacePackages)
+  console.log(`build-win-arm64-portable: selected ${String(closure.length)} workspace packages for @deepseek-ai/dsh closure`)
 
-  await materializeStagedLinks(appDir)
-  await deduplicateStagedWorkspacePackages(appDir, appDir)
-  await verifyStagedDependencies(appDir)
+  const tarballDir = mkdtempSync(join(tmpdir(), 'dsh-win-arm64-tarballs-'))
+  const appDir = join(options.output, 'app')
+  try {
+    await packWorkspaceClosure(closure, tarballDir)
+    await installStandaloneApp(closure, tarballDir, appDir)
+  } finally {
+    await rm(tarballDir, { recursive: true, force: true })
+  }
+
   await pruneForeignNativePayloads(appDir)
 
   const runtimeDestination = join(options.output, 'primary-runtime')
@@ -255,11 +464,29 @@ async function main(): Promise<void> {
 
   if (!options.skipSmoke) {
     smokePrimaryRuntime(runtimeDestination)
-    const versionOut = execFileSync('cmd.exe', ['/d', '/c', join(options.output, 'dsh.cmd'), '--version'], {
-      encoding: 'utf8',
-      timeout: 60_000,
-    }).trim()
-    console.log(`build-win-arm64-portable: smoke dsh --version => ${versionOut}`)
+    const dshCmd = join(options.output, 'dsh.cmd')
+    const smokeHome = mkdtempSync(join(tmpdir(), 'dsh-portable-smoke-'))
+    try {
+      const smokeEnv = { ...process.env, DSH_HOME: smokeHome, DSH_TELEMETRY_DISABLED: '1' }
+      const versionOut = execFileSync('cmd.exe', ['/d', '/c', dshCmd, '--version'], {
+        encoding: 'utf8',
+        env: smokeEnv,
+        timeout: 60_000,
+      }).trim()
+      console.log(`build-win-arm64-portable: smoke dsh --version => ${versionOut}`)
+
+      const dumpOut = execFileSync('cmd.exe', ['/d', '/c', dshCmd, '--profile', 'web', '--dump-default-config'], {
+        encoding: 'utf8',
+        env: smokeEnv,
+        timeout: 60_000,
+      })
+      if (!dumpOut.includes('@deepseek-ai/dsh-web-app')) {
+        throw new Error('build-win-arm64-portable: web profile dump did not include @deepseek-ai/dsh-web-app')
+      }
+      console.log('build-win-arm64-portable: smoke dsh --profile web --dump-default-config passed')
+    } finally {
+      await rm(smokeHome, { recursive: true, force: true })
+    }
   }
 
   console.log(`build-win-arm64-portable: ready at ${options.output}`)
