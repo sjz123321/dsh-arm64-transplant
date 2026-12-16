@@ -54,7 +54,7 @@ jobs:
       PACKAGE_SOURCE_REF: ${{ github.ref_name }}
       PACKAGE_TEST_RELEASE_ID: ${{ inputs.test_release_id }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Configure persistent package caches
@@ -104,7 +104,7 @@ jobs:
       DESKTOP_PACKAGE_RUNNER: ${{ needs.package.outputs.runner-name }}
       DESKTOP_ARCHIVE_NAME: linux-x64-test-nightly-${{ github.run_id }}-${{ needs.package.outputs.attempt }}.zip
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           path: artifact-archiver
