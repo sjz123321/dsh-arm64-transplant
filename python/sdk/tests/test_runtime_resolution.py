@@ -155,13 +155,16 @@ def test_windows_runtime_uses_exe_payload_and_exe_sidecar(
     assert runtime.bundled_runtime_path() == executable
 
 
-def test_current_platform_supports_windows_x64_only(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_current_platform_supports_windows_x64_and_arm64(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(runtime.sys, "platform", "win32")
     monkeypatch.setattr(runtime.platform, "machine", lambda: "AMD64")
     assert runtime._current_platform_tag() == "win-x64"
 
     monkeypatch.setattr(runtime.platform, "machine", lambda: "ARM64")
-    with pytest.raises(FileNotFoundError, match="Windows x64"):
+    assert runtime._current_platform_tag() == "win-arm64"
+
+    monkeypatch.setattr(runtime.platform, "machine", lambda: "x86")
+    with pytest.raises(FileNotFoundError, match="Windows x64/arm64"):
         runtime._current_platform_tag()
 
 
