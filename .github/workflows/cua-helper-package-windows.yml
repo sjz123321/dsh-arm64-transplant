@@ -109,7 +109,7 @@ jobs:
           CUA_WINDOWS_RUN_ID: ${{ inputs.cua_windows_run_id }}
           CUA_BUILD_KEY: ${{ steps.build-inputs.outputs.build-key }}
         run: node scripts/cua-helper/select-artifact.ts --windows
-      - uses: pnpm/action-setup@v5.0.0
+      - uses: pnpm/action-setup@v6
         if: inputs.sign && steps.retained.outputs.artifact-id == ''
         with:
           dest: ${{ runner.temp }}/setup-pnpm-cua-${{ github.run_id }}-${{ github.run_attempt }}
