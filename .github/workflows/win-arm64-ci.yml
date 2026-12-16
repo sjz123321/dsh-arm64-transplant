@@ -242,16 +242,16 @@ jobs:
         if: github.event_name == 'push' || inputs.build_portable
         run: |
           $ErrorActionPreference = 'Stop'
-          $args = @(
+          $portableArgs = @(
             'exec', 'tsx', 'scripts/build-win-arm64-portable.ts',
             '--skip-build',
             '--output', 'dist/dsh-win-arm64-portable',
             '--primary-runtime', 'dist/primary-runtime-out/primary-runtime'
           )
           if (Test-Path -LiteralPath 'dist/cua-helper-win-arm64/dsh-cua-windows.exe') {
-            $args += @('--cua-helper', 'dist/cua-helper-win-arm64')
+            $portableArgs += @('--cua-helper', 'dist/cua-helper-win-arm64')
           }
-          pnpm @args
+          pnpm @portableArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           New-Item -ItemType Directory -Force -Path 'dist/release' | Out-Null
