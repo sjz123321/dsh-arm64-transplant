@@ -61,9 +61,9 @@ export function parsePortableArgs(args: readonly string[]): PortableBuildOptions
 }
 
 async function runPnpm(label: string, args: readonly string[]): Promise<void> {
-  const invocation = pnpmInvocation(args)
+  const [command, commandArgs] = pnpmInvocation([...args])
   await new Promise<void>((resolvePromise, reject) => {
-    const child = spawn(invocation.command, invocation.args, {
+    const child = spawn(command, commandArgs, {
       cwd: root,
       stdio: 'inherit',
       env: process.env,
