@@ -68,7 +68,7 @@ jobs:
           python-version: '3.12'
           architecture: arm64
 
-      - uses: actions/setup-dotnet@v5.4.0
+      - uses: actions/setup-dotnet@v6
         if: github.event_name == 'push' || inputs.build_cua_helper || inputs.run_native_tests
         with:
           dotnet-version: '10.0.x'
